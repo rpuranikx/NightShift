@@ -2,6 +2,9 @@ resources:
   jobs:
     nightshift_nightly:
       name: nightshift_nightly
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"   # 6:00 AM, before anyone is in
+        timezone_id: America/Chicago
       parameters:
         - name: catalog
           default: ${var.catalog}
