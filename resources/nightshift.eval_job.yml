@@ -1,0 +1,19 @@
+resources:
+  jobs:
+    nightshift_agent_eval:
+      name: nightshift_agent_eval
+      # No schedule: run it after changing the prompt, the tools, the model or gold.
+      #   databricks bundle run nightshift_agent_eval
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: schema
+          default: ${var.schema}
+        - name: model
+          default: system.ai.meta-llama-3-3-70b-instruct
+        - name: max_nights
+          default: "8"
+      tasks:
+        - task_key: agent_eval
+          notebook_task:
+            notebook_path: ../src/06_agent_eval.py
