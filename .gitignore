@@ -3,3 +3,5 @@
 # Hallmark design-check output
 .hallmark/
 docs/.hallmark/
+__pycache__/
+.pytest_cache/

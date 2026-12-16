@@ -1,0 +1,60 @@
+# The data contract for bench logs.
+#
+# This is what another lab has to send for NightShift to use their results. Rows that
+# break it don't fail the job and don't reach silver: they land in bronze_quarantine
+# with the names of the rules they broke, so the sending team can fix them and we can
+# count them.
+#
+# To add a lab: drop their files under raw_logs/<path>, add a source below with a
+# mapping from their columns to ours, and add their benches to raw_logs/benches_<lab>.csv.
+
+version: 1
+
+# Columns every test result must have once it's mapped. Types are checked, not cast:
+# bronze keeps strings, silver does the casting.
+columns:
+  event:           {required: true, allowed: [test_result, watchdog_reboot]}
+  result_id:       {required: true}
+  run_id:          {required: true}
+  bench_id:        {required: true, registered: true}   # must be in bronze_benches
+  build_id:        {required: true}
+  suite:           {required: true}
+  test_name:       {required: true}
+  display:         {required: true, type: int}
+  started_at:      {required: true, type: timestamp}    # ISO-8601 or epoch seconds
+  duration_s:      {type: double}
+  status:          {required: true, allowed: [PASS, FAIL, ERROR]}
+  error_message:   {}
+  screenshot_path: {}
+
+# The column rules above apply to test results. Watchdog events only need these.
+watchdog_columns:
+  run_id:   {required: true}
+  bench_id: {required: true, registered: true}
+  at:       {required: true, type: timestamp}
+
+sources:
+  # Our own benches. Their logs already use our column names.
+  - name: nightshift
+    path: runs/
+    format: json
+
+  # Example partner lab with its own CSV export. See 07_sample_partner_logs.
+  # Each mapping value is a Spark SQL expression over their columns.
+  - name: lab_c
+    path: incoming/lab_c/
+    format: csv
+    mapping:
+      event:           "'test_result'"
+      result_id:       "concat(run, '-', suite, '-', testcase, '-d', screen)"
+      run_id:          "run"
+      bench_id:        "concat('LABC-', lpad(rig, 2, '0'))"
+      build_id:        "fw_build"
+      suite:           "lower(suite)"
+      test_name:       "testcase"
+      display:         "screen"
+      started_at:      "CAST(CAST(ts_ms AS BIGINT) DIV 1000 AS STRING)"
+      duration_s:      "secs"
+      status:          "CASE lower(result) WHEN 'passed' THEN 'PASS' WHEN 'failed' THEN 'FAIL' WHEN 'error' THEN 'ERROR' ELSE upper(result) END"
+      error_message:   "nullif(msg, '')"
+      screenshot_path: "CAST(NULL AS STRING)"

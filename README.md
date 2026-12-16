@@ -39,7 +39,8 @@ Three problems are hidden in the data. The true cause of every failure goes only
 
 ```mermaid
 flowchart LR
-    A[Bench logs<br/>JSONL, CSV] -->|Auto Loader| B[Bronze<br/>raw, all strings]
+    A[Bench logs<br/>JSONL, CSV] -->|Auto Loader<br/>+ data contract| B[Bronze<br/>raw, all strings]
+    A -.->|breaks contract| Q[bronze_quarantine]
     B -->|Lakeflow pipeline<br/>+ expectations| C[Silver<br/>deduped, typed]
     C --> D[Gold<br/>bench health, flaky tests,<br/>build regressions]
     D --> X{Data checks}
@@ -49,11 +50,12 @@ flowchart LR
     D --> H
     D --> G[Dashboard]
     H --> I[Morning report]
+    H -.-> V[Agent evals<br/>vs answer key]
     J[Engineer reviews] --> K[triage_feedback]
     K --> E
 ```
 
-The project is a Databricks Asset Bundle. The pipeline, the job and the notebooks are all defined in this repo, and one job runs the whole chain:
+The project is a Databricks Asset Bundle. The pipeline, the jobs and the notebooks are all defined in this repo, and one job runs the whole chain every morning at 6 AM Chicago time:
 
 ```
 setup → generate_logs → bronze_ingest → silver_gold (pipeline) → check_gold → triage_model → morning_agent
@@ -61,19 +63,25 @@ setup → generate_logs → bronze_ingest → silver_gold (pipeline) → check_g
 
 ```
 databricks.yml                     bundle config, catalog/schema variables
+contracts/bench_logs.yml           what a lab's logs must look like, and how each lab's columns map to ours
 resources/
-  nightshift.job.yml               the job above
+  nightshift.job.yml               the nightly job above
+  nightshift.eval_job.yml          agent evals, run after any change to the agent
   nightshift.pipeline.yml          Lakeflow pipeline for silver and gold
 src/
   00_setup.py                      schema, raw_logs volume, feedback table
   01_generate_logs.py              synthetic bench logs
-  02_bronze_ingest.py              Auto Loader into bronze
+  02_bronze_ingest.py              Auto Loader into bronze, checked against the contract
   pipelines/silver.sql             cleaning and data quality
   pipelines/gold.sql               bench health, flaky tests, regressions
   checks/check_gold_tables.py      stops the job if gold stops finding the planted problems
   03_triage_model.py               failure classifier
   04_morning_agent.py              the agent
   05_triage_feedback.py            review queue for engineers (run by hand)
+  06_agent_eval.py                 replays the agent on held-out nights and grades the reports
+  07_sample_partner_logs.py        a sample export from another lab (run by hand)
+  nightshift/                      plain Python the notebooks import: agent, eval checks, contract
+tests/                             pytest for the eval checks and the contract (runs in CI)
 ```
 
 ## Decisions
@@ -140,6 +148,49 @@ After:
 
 The takeaway: if a rule can be written in SQL, put it in SQL. Let the LLM do the writing, not the deciding.
 
+## Agent evals
+
+The triage model has accuracy and F1. The agent needed the same thing: a number that says whether a prompt or model change made the report better or worse, instead of me reading a few reports and deciding it looks fine.
+
+`06_agent_eval` replays the agent on the 8 held-out nights and grades each report against the answer key (`ground_truth.csv`). The agent never sees the answer key, only the model's predictions, so the evals can tell "the report is wrong" apart from "the report faithfully repeated a wrong prediction."
+
+| Check | What it catches |
+| --- | --- |
+| `defects_follow_model` | Something under "File a defect" that the model didn't call a real defect with confidence >= 0.7. That's the agent deciding on its own. |
+| `defects_are_real` | Something under "File a defect" that isn't a real defect in the answer key. If this fails but the one above passes, the model was wrong, not the agent. |
+| `grounded_names` | Any bench, build or test name that no tool returned. The fabrication check. |
+| `low_confidence_routed_to_human` | A low-confidence call stated as fact in sections 2 to 5. |
+| `no_stale_regressions` | v2.4.1 filed as a defect on a night it didn't run. |
+| `hardware_benches_caught` | A bench with 3+ real ADB failures missing from Hardware attention. |
+| `leads_with_worst_bench` | The worst hardware bench not named in the summary. |
+| `flaky_called_flaky` | brightness_slider filed as a defect or not called flaky. |
+| `real_defects_mentioned` | A real defect that hit 2+ benches never mentioned. |
+| `has_all_sections`, `under_word_limit`, `used_triage_summary_first` | Format and the "start with the summary tool" rule. |
+
+All of them are plain Python string and set checks in `nightshift/report_eval.py`. No LLM grades the LLM: the answers are known, so code can check them for free and gives the same result every time. They're wrapped as MLflow scorers, so each night's report shows up in the MLflow evaluation UI next to its trace, and every run is appended to `agent_eval_results` with the model and a hash of the prompt.
+
+The first five checks have to pass on every night. A made-up bench or a fake defect is what makes engineers stop reading the report. The rest need to hold on most nights. If a bar is missed, the eval job fails.
+
+The agent code lives in `nightshift/agent.py`, and both the nightly notebook and the eval import it, so the evals test the code that actually runs. When replaying an old night, the trend tools only look at nights up to that one, so the agent can't see the future.
+
+Limits: the known-issues tool (flaky tests, build regressions) is computed over all 30 nights, so on an early night the agent knows things it couldn't have known yet. The held-out nights are the last 8, where that barely matters. And 8 nights is a small sample: one bad night moves a soft check by 12 points.
+
+## Data contract
+
+The bronze ingest used to trust whatever files showed up. That's fine for one lab I generate myself, but the first thing that happens when a second team plugs in is a file with different column names, a timestamp in milliseconds, or a status nobody expected.
+
+`contracts/bench_logs.yml` says what a test result must look like: required columns, which ones must parse as numbers or timestamps, allowed status values, and that the bench has to be registered. Each lab is a source in that file, with a mapping from their columns to ours written as Spark SQL expressions. Adding a lab is a YAML change, not a code change.
+
+`02_bronze_ingest` runs one Auto Loader stream per source. Each micro-batch is checked against the contract: rows that pass go to `bronze_runs`, rows that don't go to `bronze_quarantine` with the names of the rules they broke. A bad file never fails the job and never reaches silver, and the quarantine table tells the other team exactly what to fix.
+
+- **Schema drift doesn't stop the stream.** Auto Loader runs in `rescue` mode, so a new column from another lab lands in `_rescued_data` instead of failing the job.
+- **Retries don't duplicate rows.** Each micro-batch write uses `txnAppId` and `txnVersion`, so if a batch is retried, Delta skips the rows it already wrote.
+- **Bronze still keeps strings.** The contract checks that a value *can* be parsed; silver still does the parsing.
+
+`07_sample_partner_logs` writes a sample export from "Lab C": CSV, their own column names, epoch milliseconds, lowercase results, an extra column, and four rows that break the contract on purpose. Run it, rerun the job, and Lab C's good rows show up in bronze and the dashboard while the four bad ones sit in quarantine with their reasons.
+
+Lab C's failures don't get a triage prediction yet, because the model only scores failures that have a label. That's the "train on engineer reviews only" item below.
+
 ## Why Databricks
 
 **Couldn't this just be a Jupyter notebook?** For the analysis, yes. 64,000 log lines fit in pandas on a laptop, and I could have found all three planted problems in an afternoon that way. But finding them once isn't the job. The job is a report waiting every morning, from logs that keep arriving, that people can trust and act on. That's where a notebook on my laptop stops working:
@@ -170,10 +221,21 @@ Works on Databricks Free Edition.
 databricks auth login --host https://<your-workspace>.cloud.databricks.com
 databricks bundle deploy
 databricks bundle run nightshift_nightly
+databricks bundle run nightshift_agent_eval    # after changing the prompt, tools or model
+```
+
+Bundles deployed in development mode pause schedules, so the 6 AM run only fires from a production target or after unpausing it in the Jobs UI.
+
+The eval checks and the contract have unit tests that run without Databricks:
+
+```bash
+pip install pytest pyyaml pyspark
+pytest tests/
 ```
 
 ## What's next
 
-- A plug-in-your-own-data mode: a documented input format, a demo flag that turns off the generator, and training on engineer reviews only.
+- Train and score on engineer reviews only, so a lab with no answer key (like Lab C) gets triage predictions too.
+- A demo flag that turns off the generator.
 - Trigger the job when new log files arrive instead of on a schedule.
 - A demo site with a walkthrough of the decisions and a recording of the agent.
